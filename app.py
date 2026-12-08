@@ -16,6 +16,8 @@ No packages to install: only the Python standard library is used.
 """
 import base64
 import csv
+import itertools
+import difflib
 import io
 import json
 import os
@@ -44,6 +46,9 @@ ACCOUNTS = DATA / "accounts"  # one folder per account, named by its Zerodha cli
 TRADES = "trades.csv"
 HOLDINGS = "holdings.json"
 META = "meta.json"
+OUTSIDE = "outside_lots.json"  # shares that came without a trade, dated as Console shows them
+COST_SPLITS = "cost_splits.json"  # a demerger: {parent ISIN: {"date", "keep", "child"}}, worked out by --pnl
+VERIFIED = "verified.json"  # what was last checked against Zerodha Console: see --verify
 CATEGORIES = "categories.json"  # your own groups, like Gold or Stocks, and which holding is in which
 ACCOUNT = "account.json"  # {"id": client ID, "name": account holder}
 CLIENT_ID = re.compile(r"^[A-Z0-9]{2,12}$")
@@ -402,7 +407,27 @@ def search_by_isin(isin):
     return out
 
 
-def get_prices(symbol, isin, first_date, ticker=None):
+def fill_old_names(data, path, old_symbols, start):
+    """A renamed share starts a new Yahoo history on the day of the rename: add what the old names have."""
+    first = data["prices"][0][0]
+    if first <= (date.fromisoformat(start) + timedelta(days=10)).isoformat():
+        return data
+    have = {d for d, _ in data["prices"]}
+    for old in old_symbols:
+        for tk in (old + ".NS", old + ".BO"):
+            try:
+                older = fetch_yahoo(tk, date.fromisoformat(start))
+            except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError, TypeError):
+                continue
+            data["prices"] = sorted(data["prices"] + [p for p in older["prices"] if p[0] < first and p[0] not in have])
+            have = {d for d, _ in data["prices"]}
+            first = data["prices"][0][0]
+            break
+    write_atomic(path, json.dumps(data))
+    return data
+
+
+def get_prices(symbol, isin, first_date, ticker=None, old_symbols=()):
     path = PRICES / (re.sub(r"[^A-Za-z0-9_.&-]", "_", symbol) + ".json")
     today = date.today().isoformat()
     start = (date.fromisoformat(first_date) - timedelta(days=30)).isoformat()
@@ -445,7 +470,7 @@ def get_prices(symbol, isin, first_date, ticker=None):
                 pass
         data = attempt(more + [symbol + ".BO"], tried)
     if data is not None:
-        return data
+        return fill_old_names(data, path, old_symbols, start)
     if cached and cached.get("prices"):  # keep the older prices if today's fetch failed
         cached["error"] = "Could not refresh prices today; showing prices up to %s." % cached["prices"][-1][0]
         return cached
@@ -515,7 +540,12 @@ def split_factor(splits, day):
     return f
 
 
-def build_holding(key, isin, symbol, trades, px, snap_item, snap_date):
+def by_day(orders):
+    """Orders in the order they are worked through: a day's buys before its sells."""
+    return sorted(orders, key=lambda o: (o["date"], o["type"] == "SELL"))
+
+
+def build_holding(key, isin, symbol, trades, px, snap_item, snap_date, outside_lots=(), cost_split=None):
     splits = px.get("splits", [])
     if trades:
         first = min(t["trade_date"] for t in trades)
@@ -534,6 +564,10 @@ def build_holding(key, isin, symbol, trades, px, snap_item, snap_date):
         o["qty"] += q
         o["value"] += q * p
         o["fills"] += 1
+    for i, x in enumerate(outside_lots):  # shares that came without a trade, with the date and price Console has
+        orders["outside-%d" % i] = {"id": "outside-%d" % i, "orderId": "outside", "symbol": symbol, "date": x["date"], "time": "",
+                                    "type": "BUY", "exchange": "", "qty": float(x["qty"]), "value": float(x["qty"]) * float(x["price"]),
+                                    "fills": 1, "adjusted": False, "outside": x.get("kind", "outside"), "estimated": bool(x.get("estimated"))}
     orders = sorted(orders.values(), key=lambda o: (o["date"], o["time"]))
     for o in orders:
         o["price"] = o["value"] / o["qty"] if o["qty"] else 0.0
@@ -549,35 +583,47 @@ def build_holding(key, isin, symbol, trades, px, snap_item, snap_date):
     def mark(day):
         steps.append([day, round(held(), 6), round(cost(), 2)])
 
+    unmatched = [0.0]  # shares sold that no buy in the trades covers
+    demerged = []  # the lots a demerger took cost from: [date, shares, price before]
+    event = [bool(cost_split)]
+
     def run(o):
         nonlocal realised, missing
+        if event[0] and o["date"] >= cost_split["date"]:  # a demerger moved part of the cost to the new shares
+            event[0] = False
+            demerged.extend([l[2], l[0], l[1]] for l in lots)
+            for l in lots:
+                l[1] *= cost_split["keep"]
         if o["type"] == "BUY":
-            lots.append([o["qty"], o["price"]])
+            lots.append([o["qty"], o["price"], o["date"]])
             mark(o["date"])
             return
         left, gain = o["qty"], 0.0
-        while left > EPS and lots:
-            take = min(left, lots[0][0])
-            gain += (o["price"] - lots[0][1]) * take
-            lots[0][0] -= take
+        # Kite first sets a sale against shares bought the same day, then the oldest shares
+        for lot in sorted(lots, key=lambda l: l[2] != o["date"]):
+            if left <= EPS:
+                break
+            take = min(left, lot[0])
+            gain += (o["price"] - lot[1]) * take
+            lot[0] -= take
             left -= take
-            if lots[0][0] <= EPS:
-                lots.pop(0)
+        lots[:] = [l for l in lots if l[0] > EPS]
         realised += gain
         booked[fin_year(o["date"])] = booked.get(fin_year(o["date"]), 0.0) + gain
         if left > EPS:
             missing = True  # sold more than the trades show was bought
+            unmatched[0] += left
         mark(o["date"])
 
     def held():
-        return sum(q for q, _ in lots)
+        return sum(lot[0] for lot in lots)
 
     def cost():
-        return sum(q * p for q, p in lots)
+        return sum(lot[0] * lot[1] for lot in lots)
 
     recon = None
     if snap_date is not None:
-        for o in orders:
+        for o in by_day(orders):
             if o["date"] < snap_date:  # the holdings file doesn't include that day's trades yet
                 run(o)
         trade_qty, trade_avg = held(), (cost() / held() if held() > EPS else 0.0)
@@ -587,9 +633,14 @@ def build_holding(key, isin, symbol, trades, px, snap_item, snap_date):
         k_avg = snap_item["avg"] / f if snap_item else 0.0
         diff = k_qty - trade_qty
         if diff > EPS:
-            lots.append([diff, k_avg])
+            lots.append([diff, k_avg, snap_date])
         elif diff < -EPS:
             drop = -diff
+            if drop < 1 and k_qty < EPS and orders:  # a share left over after a split, all sold: Console books its cost as a loss
+                day = max(o["date"] for o in orders if o["date"] < snap_date)
+                lost = sum(min(drop, l[0]) * l[1] for l in lots[:1])
+                realised -= lost
+                booked[fin_year(day)] = booked.get(fin_year(day), 0.0) - lost
             while drop > EPS and lots:  # shares that left without a sell (demerger, transfer out…)
                 take = min(drop, lots[0][0])
                 lots[0][0] -= take
@@ -610,11 +661,11 @@ def build_holding(key, isin, symbol, trades, px, snap_item, snap_date):
         mark(snap_date)
         if abs(outside) > 0.005:  # counted as if put in (or taken out) on the holdings file date
             flows.append((snap_date, -outside))
-        for o in orders:
+        for o in by_day(orders):
             if o["date"] >= snap_date:
                 run(o)
     else:
-        for o in orders:
+        for o in by_day(orders):
             run(o)
         # A split or bonus can leave part of a share; Kite pays that part in cash
         frac = held() - int(held() + EPS)
@@ -655,26 +706,84 @@ def build_holding(key, isin, symbol, trades, px, snap_item, snap_date):
         "last": last, "lastDate": last_date, "priceFrom": price_from,
         "dayChange": (last - prev) / prev if last is not None and prev else 0.0,
         "xirr": rate, "xirrDays": days, "outsideCost": outside, "booked": booked, "flows": flows,
-        "steps": steps,
-        "missingBuys": missing, "recon": recon, "priceError": px.get("error"), "splits": splits,
+        "steps": steps, "lots": [[round(q, 6), round(p, 4), d] for q, p, d in lots] if qty else [],
+        "missingBuys": missing, "unmatchedQty": round(unmatched[0], 6), "demerged": demerged,
+        "plugQty": round(max(recon["kiteQty"] - recon["tradeQty"], 0.0), 6) if recon else 0.0,
+        "recon": recon, "priceError": px.get("error"), "splits": splits,
         "symbols": sorted({o["symbol"] for o in orders}),
         "orders": orders, "prices": prices,
     }
 
 
-def portfolio(acc):
+def relink_isins(groups, snap_items):
+    """A split or face value change gives a share a new ISIN. Trades stay under the old one and the
+    holdings file shows the new one: move the trades to the new ISIN, so one share is not two rows."""
+    def newest(g):
+        return max(g, key=lambda t: (t["trade_date"], t["order_execution_time"]))["symbol"]
+
+    lone_trades = {k: newest(g) for k, g in groups.items() if k not in snap_items}
+    lone_snaps = {k: v["symbol"] for k, v in snap_items.items() if k not in groups}
+    pairs = sorted(((difflib.SequenceMatcher(None, ts, ss).ratio(), tk, sk)
+                    for tk, ts in lone_trades.items() for sk, ss in lone_snaps.items()
+                    if len(tk) == 12 and tk[:9] == sk[:9] or ts == ss), reverse=True)  # same fund / company
+    done_t, done_s = set(), set()
+    for ratio, tk, sk in pairs:
+        if tk in done_t or sk in done_s or ratio < 0.6:
+            continue
+        done_t.add(tk)
+        done_s.add(sk)
+        for t in groups.pop(tk):
+            t["isin"] = sk
+            groups.setdefault(sk, []).append(t)
+
+
+def estimate_outside(built, outside, pxs, snap_date):
+    """Dated lots for held shares that have no trades and no date from Console.
+    A demerger child is dated on the buys of its parent: the parent's average price fell by the child's cost."""
+    orphans = {k: h for k, h in built.items() if h["qty"] > 0 and not h["orders"] and k not in outside}
+    if not orphans:
+        return {}
+    out, left = {}, dict(orphans)
+    parents = [h for h in built.values() if h["recon"] and h["recon"]["costChanged"] and h["lots"]]
+    for p in parents:
+        drop = (p["recon"]["tradeAvg"] - p["recon"]["kiteAvg"]) * p["recon"]["kiteQty"]
+        if drop <= 0:
+            continue
+        cands = list(left.items())
+        for n in range(len(cands), 0, -1):
+            hit = next((c for c in itertools.combinations(cands, n)
+                        if abs(sum(h["invested"] for _, h in c) - drop) <= max(1.0, 0.02 * drop)), None)
+            if hit:
+                for k, h in hit:
+                    total = sum(l[0] for l in p["lots"])
+                    out[k] = [{"date": l[2], "qty": h["qty"] * l[0] / total, "price": h["avg"], "kind": "demerger", "estimated": True,
+                               "from": p["symbol"]} for l in p["lots"]]
+                    left.pop(k)
+                break
+    for k, h in left.items():  # no parent found: the first day we have a price, else the holdings file day
+        first = pxs[k]["prices"][0][0] if pxs.get(k, {}).get("prices") else snap_date
+        kind = "gold bond" if h["symbol"].startswith("SGB") else "moved in"
+        out[k] = [{"date": first, "qty": h["qty"], "price": h["avg"], "kind": kind, "estimated": True}]
+    return out
+
+
+def portfolio(acc, extra=None):
     trades = load_trades(acc)
     snap = read_json(acc / HOLDINGS, None)
     snap_items = snap["items"] if snap else {}
     groups = {}
     for t in trades:
         groups.setdefault(t.get("isin") or t["symbol"], []).append(t)
+    relink_isins(groups, snap_items)
     keys = set(groups) | set(snap_items)
 
     def symbol_of(k):  # the newest name: from the holdings file, else the latest trade
         if k in snap_items:
             return snap_items[k]["symbol"]
         return max(groups[k], key=lambda t: (t["trade_date"], t["order_execution_time"]))["symbol"]
+
+    def old_names(k):
+        return sorted({t["symbol"] for t in groups.get(k, [])} - {symbol_of(k)})
 
     def isin_of(k):
         if k in groups and groups[k][0].get("isin"):
@@ -686,15 +795,46 @@ def portfolio(acc):
             return min(t["trade_date"] for t in groups[k])
         return (date.fromisoformat(snap["date"]) - timedelta(days=365)).isoformat()
 
+    outside = read_json(acc / OUTSIDE, {})
+    splits_file = read_json(acc / COST_SPLITS, {})
+    if extra:  # trial values from --pnl, not saved
+        outside.update(extra.get("outside", {}))
+        splits_file.update(extra.get("splits", {}))
+
+    def price_start(k):  # the oldest day we need prices for: a trade, or shares that came without one
+        return min([first_date(k)] + [x["date"] for x in outside.get(k, [])])
+
     PRICES.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=8) as ex:
-        pxs = dict(zip(keys, ex.map(lambda k: get_prices(symbol_of(k), isin_of(k), first_date(k)), keys)))
-    holdings = [build_holding(k, isin_of(k), symbol_of(k), groups.get(k, []), pxs[k], snap_items.get(k),
-                              snap["date"] if snap else None) for k in keys]
+        pxs = dict(zip(keys, ex.map(lambda k: get_prices(symbol_of(k), isin_of(k), price_start(k), old_symbols=old_names(k)), keys)))
+    snap_date = snap["date"] if snap else None
+
+    def build(k):
+        return build_holding(k, isin_of(k), symbol_of(k), groups.get(k, []), pxs[k], snap_items.get(k), snap_date,
+                             outside.get(k, []), splits_file.get(k))
+
+    built = {}
+    for k in sorted(keys, key=lambda k: k not in splits_file):  # a demerged share first: its new shares get its cost
+        built[k] = build(k)
+        sp = splits_file.get(k)
+        if sp and sp.get("child") in keys:
+            outside[sp["child"]] = [{"date": d, "qty": q * sp.get("ratio", 1), "price": p * (1 - sp["keep"]) / sp.get("ratio", 1),
+                                     "kind": "demerger"} for d, q, p in built[k]["demerged"]]
+    # Shares Kite holds that no trade explains (a demerger, shares moved in, a gold bond) get a dated lot, so they show on the chart
+    estimates = estimate_outside(built, outside, pxs, snap_date)
+    if estimates:
+        outside.update(estimates)
+        for k in estimates:
+            pxs[k] = get_prices(symbol_of(k), isin_of(k), price_start(k), old_symbols=old_names(k))
+            built[k] = build(k)
+    holdings = list(built.values())
     holdings.sort(key=lambda h: (-h["current"], h["symbol"]))
     insights = make_insights(holdings, min((first_date(k) for k in keys), default=None))
     for h in holdings:
         h["autoCategory"] = asset_class(h)  # used until you put it in a category yourself
+    ver = read_json(acc / VERIFIED, {}).get("holdings", {})
+    for h in holdings:
+        h["verified"] = ver.get(h["key"]) or ver.get(h["symbol"])
     meta = read_json(acc / META, {})
     return {
         "account": account_info(acc),
@@ -902,8 +1042,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def host_ok(self):
         # Only answer pages opened as localhost, so other websites can't read or change your data
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
-        return host in ALLOWED_HOSTS
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].lower()
+        # Also your own Tailscale address (…ts.net), so your phone can open it through `tailscale serve`
+        return host in ALLOWED_HOSTS or host.endswith(".ts.net")
 
     def do_GET(self):
         if not self.host_ok():
@@ -947,9 +1088,220 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": str(e)})
 
 
+# ---------- check the numbers against Zerodha Console: python3 app.py --verify snapshot.json ----------
+
+def day_lots(lots):
+    """[(date, shares, price)] with the buys of one day joined, so one order in parts equals one lot."""
+    by = {}
+    for lot in lots:
+        d, q, p = lot["date"], float(lot["qty"]), float(lot["price"])
+        a = by.setdefault(d, [0.0, 0.0])
+        a[0] += q
+        a[1] += q * p
+    return sorted((d, q, c / q if q else 0.0) for d, (q, c) in by.items())
+
+
+def check_holding(h, c):
+    """What differs between the app's holding h and Console's c (a list of plain sentences)."""
+    diffs = []
+    mine_qty = h["qty"]
+    if abs(mine_qty - float(c["qty"])) > 1e-4:
+        diffs.append("quantity: app %s, Console %s" % (mine_qty, c["qty"]))
+    if c.get("avg") is not None and abs(h["avg"] - float(c["avg"])) > 0.01:
+        diffs.append("average price: app %.2f, Console %.2f" % (h["avg"], float(c["avg"])))
+    if c.get("invested") is not None and abs(h["invested"] - float(c["invested"])) > 1:
+        diffs.append("invested: app %.2f, Console %.2f" % (h["invested"], float(c["invested"])))
+    if c.get("lots"):
+        mine = day_lots({"date": d, "qty": q, "price": p} for q, p, d in h.get("lots", []))
+        theirs = day_lots(c["lots"])
+        for d, q, p in mine:
+            m = next((t for t in theirs if t[0] == d), None)
+            if m is None:
+                diffs.append("buy on %s (%s @ %.2f) is in the app but not in Console" % (d, q, p))
+            elif abs(m[1] - q) > 1e-4 or abs(m[2] - p) > 0.01:
+                diffs.append("buy on %s: app %s @ %.2f, Console %s @ %.2f" % (d, q, p, m[1], m[2]))
+        for d, q, p in theirs:
+            if not any(m[0] == d for m in mine):
+                diffs.append("buy on %s (%s @ %.2f) is in Console but not in the app" % (d, q, p))
+    return diffs
+
+
+def notes_to_lots(note):
+    """Console's non-trade entries 'yymmdd:qty:price:type' -> lots. A bonus is left out: the split logic already adds it."""
+    out = []
+    for part in (note or "").split(","):
+        bits = part.split(":")
+        if len(bits) != 4 or bits[3] not in ("discrepant", "demerger"):
+            continue
+        d = bits[0]
+        out.append({"date": "20%s-%s-%s" % (d[:2], d[2:4], d[4:6]), "qty": float(bits[1]), "price": float(bits[2]), "kind": bits[3]})
+    return out
+
+
+def compare_all(acc, snap, day):
+    data = portfolio(acc)
+    mine = [h for h in data["holdings"] if h["qty"] > 0]
+    by_isin = {h["isin"]: h for h in mine if h["isin"]}
+    by_symbol = {s: h for h in mine for s in h["symbols"] + [h["symbol"]]}
+    out, only_console, seen, pairs = {}, [], set(), {}
+    for c in snap.get("holdings", []):
+        h = by_isin.get(c.get("isin")) or by_symbol.get(c.get("symbol"))
+        if h is None:
+            only_console.append(c.get("symbol") or c.get("isin"))
+            continue
+        seen.add(h["key"])
+        pairs[h["key"]] = (h, c)
+        diffs = check_holding(h, c)
+        out[h["key"]] = {"symbol": h["symbol"], "date": day, "status": "mismatch" if diffs else "ok", "diffs": diffs}
+    for h in mine:
+        if h["key"] not in seen:
+            out[h["key"]] = {"symbol": h["symbol"], "date": day, "status": "mismatch",
+                             "diffs": ["in the app (%s shares) but not in Console" % h["qty"]]}
+    return out, only_console, pairs
+
+
+def verify(snapshot_path):
+    snap = json.loads(Path(snapshot_path).read_text())
+    acc = account_dir(snap.get("account"))
+    day = snap.get("date") or date.today().isoformat()
+    outside = {k: [x for x in v if x.get("kind") != "console-dated"] for k, v in read_json(acc / OUTSIDE, {}).items()}
+    outside = {k: v for k, v in outside.items() if v}
+    for c in snap.get("holdings", []):  # Console's own record of shares that came without a trade
+        if c.get("isin") and c.get("console_note"):
+            lots = notes_to_lots(c["console_note"])
+            if lots:
+                outside[c["isin"]] = lots
+    write_atomic(acc / OUTSIDE, json.dumps(outside, indent=1))
+    out, only_console, pairs = compare_all(acc, snap, day)
+    # Shares the app can only place on the holdings-file day, while Console dates them (a renamed or demerged share)
+    fixed = False
+    for k, v in out.items():
+        if v["status"] == "ok" or k not in pairs or k in outside:
+            continue
+        h, c = pairs[k]
+        mine = {d for _, _, d in h["lots"]}
+        extra = [l for l in day_lots(c.get("lots") or []) if l[0] not in mine]
+        stray = [l for l in h["lots"] if l[2] == (data_date := read_json(acc / HOLDINGS, {}).get("date"))]
+        if extra and stray and abs(sum(l[1] for l in extra) - sum(l[0] for l in stray)) < 1e-4:
+            outside[k] = [{"date": d, "qty": q, "price": p, "kind": "console-dated"} for d, q, p in extra]
+            fixed = True
+    if fixed:
+        write_atomic(acc / OUTSIDE, json.dumps(outside, indent=1))
+        out, only_console, pairs = compare_all(acc, snap, day)
+    write_atomic(acc / VERIFIED, json.dumps({"date": day, "holdings": out, "onlyInConsole": only_console}, indent=1))
+    bad = {k: v for k, v in out.items() if v["status"] != "ok"}
+    print("Account %s, checked on %s: %d holdings matched, %d with a difference." % (acc.name, day, len(out) - len(bad), len(bad)))
+    for v in sorted(bad.values(), key=lambda v: v["symbol"]):
+        print("  " + v["symbol"])
+        for d in v["diffs"]:
+            print("    - " + d)
+    if only_console:
+        print("In Console but not in the app: " + ", ".join(only_console))
+    print("Saved to " + str(acc / VERIFIED))
+
+
+# ---------- check the profit booked on sales against Console's P&L report: python3 app.py --pnl file --account ID ----------
+
+def read_pnl(path):
+    """Lines 'isin|symbol|FY24-25|FY25-26|FY26-27' -> {isin: {"symbol", "fy": {"2025-26": profit}}}."""
+    years = ["2024-25", "2025-26", "2026-27"]
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        bits = line.strip().split("|")
+        if len(bits) < 5 or not bits[0].startswith("IN"):
+            continue
+        out[bits[0]] = {"symbol": bits[1], "fy": {y: float(v) for y, v in zip(years, bits[2:5]) if v.strip()}}
+    return out
+
+
+def booked_by_isin(data, console):
+    """{isin: {fy: profit}} from the app. A holding Console lists under another ISIN (a rename) is matched by its name."""
+    by_symbol = {v["symbol"]: i for i, v in console.items()}
+    out = {}
+    for h in data["holdings"]:
+        isin = h["isin"] if h["isin"] in console else next((by_symbol[s] for s in h["symbols"] + [h["symbol"]] if s in by_symbol), h["isin"])
+        for fy, v in h["booked"].items():
+            out.setdefault(isin, {})
+            out[isin][fy] = out[isin].get(fy, 0.0) + v
+    return out
+
+
+def pnl_differences(data, console):
+    app = booked_by_isin(data, console)
+    diffs = []
+    for isin in sorted(set(app) | set(console)):
+        for fy in sorted(set(app.get(isin, {})) | set(console.get(isin, {}).get("fy", {}))):
+            a, c = app.get(isin, {}).get(fy, 0.0), console.get(isin, {}).get("fy", {}).get(fy, 0.0)
+            if fy != "2024-25" and abs(a - c) > 1.0:
+                diffs.append((isin, console.get(isin, {}).get("symbol", ""), fy, a, c))
+    return diffs
+
+
+def pnl(path, account, totals):
+    console = read_pnl(path)
+    acc = account_dir(account)
+    outside = {k: [x for x in v if x.get("kind") != "console-dated"] for k, v in read_json(acc / OUTSIDE, {}).items()}
+    splits = read_json(acc / COST_SPLITS, {})
+    first_day = min(t["trade_date"] for t in load_trades(acc))
+    for round_no in range(2):
+        data = portfolio(acc, {"outside": outside, "splits": splits})
+        diffs = pnl_differences(data, console)
+        if not diffs or round_no:
+            break
+        H = {h["isin"]: h for h in data["holdings"]}
+        done = set()
+        for isin, sym, fy, a, c in diffs:
+            h = H.get(isin) or next((x for x in data["holdings"] if sym in x["symbols"] + [x["symbol"]]), None)
+            if h is None or h["key"] in done:
+                continue
+            total_c = sum(console.get(isin, {}).get("fy", {}).values())
+            q0 = max(h["unmatchedQty"], h["plugQty"])
+            if q0 > 0 and not (h["qty"] == 0 and h["unmatchedQty"] > 0 and any(
+                    d[0] != isin and d[1][:4] == sym[:4] for d in diffs)):
+                # sold shares came from before the tradebook starts: work out their cost from Console's profit
+                def booked_with(p):
+                    d2 = portfolio(acc, {"outside": {**outside, h["key"]: [{"date": first_day, "qty": q0, "price": p, "kind": "discrepant"}]}, "splits": splits})
+                    return sum(next(x for x in d2["holdings"] if x["key"] == h["key"])["booked"].values())
+                r0, r1 = booked_with(0.0), booked_with(1.0)
+                if r0 - r1 > 1e-9:
+                    price = (r0 - total_c) / (r0 - r1)
+                    outside[h["key"]] = [{"date": first_day, "qty": q0, "price": round(price, 4), "kind": "discrepant"}]
+                    done.add(h["key"])
+                continue
+            sells = [o for o in h["orders"] if o["type"] == "SELL"]
+            child = next((x for x in data["holdings"] if x["unmatchedQty"] > 0 and x["key"] != h["key"] and x["symbol"][:4] == h["symbol"][:4]), None)
+            if sells and child and h["qty"] == 0:
+                proceeds = sum(o["qty"] * o["price"] for o in sells)
+                cost_full = proceeds - sum(h["booked"].values())
+                if cost_full > 0:
+                    splits[h["key"]] = {"date": min(o["date"] for o in sells), "keep": round((proceeds - total_c) / cost_full, 5),
+                                        "child": child["key"], "ratio": 1}
+                    done.add(h["key"])
+        if not done:
+            break
+        write_atomic(acc / OUTSIDE, json.dumps(outside, indent=1))
+        write_atomic(acc / COST_SPLITS, json.dumps(splits, indent=1))
+    app = booked_by_isin(data, console)
+    print("Profit booked on sales, account %s (app vs Console):" % acc.name)
+    for fy in ("2024-25", "2025-26", "2026-27"):
+        a = sum(v.get(fy, 0.0) for v in app.values())
+        c = totals.get(fy, sum(v["fy"].get(fy, 0.0) for v in console.values()))
+        print("  FY %s: app %.2f, Console %.2f, difference %.2f%s" % (fy, a, c, a - c, "" if fy in totals or fy != "2024-25" else "  (no per-share rows)"))
+    diffs = pnl_differences(data, console)
+    print("Differences left: %d" % len(diffs))
+    for isin, sym, fy, a, c in diffs:
+        print("  %s (%s) FY %s: app %.2f, Console %.2f" % (sym, isin, fy, a, c))
+
+
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
     move_old_data()
+    if "--pnl" in sys.argv:
+        arg = lambda n: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else None
+        totals = {k: float(v) for k, v in (t.split("=") for t in sys.argv if re.fullmatch(r"\d{4}-\d{2}=-?[\d.]+", t))}
+        return pnl(arg("--pnl"), arg("--account"), totals)
+    if "--verify" in sys.argv:
+        return verify(sys.argv[sys.argv.index("--verify") + 1])
     server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     url = "http://localhost:%d" % PORT
     print("Portfolio running at " + url + "   (Ctrl+C to stop)")

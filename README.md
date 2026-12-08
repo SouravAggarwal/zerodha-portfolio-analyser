@@ -145,6 +145,18 @@ PORT=9000 python3 app.py
 ```
 </details>
 
+<details>
+<summary><b>Can I open it on my phone?</b></summary>
+
+Yes, with [Tailscale](https://tailscale.com) on the laptop and the phone. Run this once on the laptop:
+
+```bash
+tailscale serve --bg --https=8443 http://localhost:8000
+```
+
+Then open `https://<your-laptop>.<your-tailnet>.ts.net:8443` on the phone. Only your own Tailscale devices can open it. Don't use `tailscale funnel` — the app has no login, so anyone on the internet could see your holdings.
+</details>
+
 ## 🗂️ Project files
 
 ```

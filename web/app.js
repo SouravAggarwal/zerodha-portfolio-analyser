@@ -72,8 +72,29 @@
     return (lo + hi) / 2;
   };
   P.xirrHtml = (o) => (o.xirr == null
-    ? `— <small class="muted">${o.xirrDays < 90 ? 'needs 3 months' : 'can’t work out'}</small>`
+    ? (o.xirrDays < 90 && o.pnlPct != null && (o.invested || o.inv) && (o.qty == null || o.qty > 0)
+      ? `<span class="${sign(o.pnlPct)}" title="Plain gain: current value against what you put in">${pct(o.pnlPct)}</span> <small class="muted">(not yearly yet)</small>`
+      : `— <small class="muted">${o.xirrDays < 90 ? 'needs 3 months' : 'can’t work out'}</small>`)
     : `<span class="${sign(o.xirr)}">${pct(o.xirr)}</span>`);
+
+  // How far below its best close so far (0 at the top, then negative)
+  P.fromTop = (h) => {
+    const p = h.prices;
+    if (!p || !p.length) return null;
+    return p[p.length - 1][1] / Math.max(...p.map((x) => x[1])) - 1;
+  };
+  P.fromTopHtml = (h) => { const v = h.qty > 0 ? P.fromTop(h) : null; return v == null ? '<span class="muted">—</span>' : `<span class="${v < -0.0005 ? 'down' : ''}">${pct(v).replace('+', '')}</span>`; };
+
+  // What happened to this share that the chart should flag: splits, renames, shares that came without a trade
+  P.events = (h) => {
+    const ev = [];
+    h.splits.forEach((s) => ev.push({ date: s.date, text: `Split or bonus ${s.num} for ${s.den}` }));
+    const real = h.orders.filter((o) => !o.outside);
+    real.forEach((o, i) => { if (i && o.symbol !== real[i - 1].symbol) ev.push({ date: o.date, text: `Renamed ${real[i - 1].symbol} → ${o.symbol}` }); });
+    const label = { demerger: 'Demerger: shares received', discrepant: 'Shares moved in', 'moved in': 'Shares moved in', 'gold bond': 'Gold bond received', 'console-dated': 'Shares moved in' };
+    h.orders.filter((o) => o.outside).forEach((o) => ev.push({ date: o.date, text: `${label[o.outside] || 'Shares moved in'}${o.estimated ? ' (date estimated)' : ''}: ${P.qty(o.qty)}` }));
+    return ev.sort((a, b) => a.date.localeCompare(b.date));
+  };
 
   // ---------- categories ----------
   const NONE = (P.NONE = 'No category');
@@ -145,8 +166,17 @@
   };
 
   // ---------- notes that explain where numbers come from ----------
+  // "Verified on": the day this was last checked against Zerodha Console (python3 app.py --verify)
+  P.verifiedHtml = (h) => {
+    const v = h.verified;
+    if (!v) return '<span class="muted">Not checked yet</span>';
+    if (v.status === 'ok') return esc(P.date(v.date));
+    return `<span class="down" title="${esc(v.diffs.join('\n'))}">Mismatch</span> <small class="muted">${esc(P.date(v.date))}</small>`;
+  };
   P.notes = (h) => {
     const n = [];
+    if (h.verified && h.verified.status === 'ok') n.push(['info', `Verified on ${P.date(h.verified.date)}: quantity, average price and every buy match Zerodha Console.`]);
+    if (h.verified && h.verified.status !== 'ok') n.push(['warn', `Mismatch with Zerodha Console on ${P.date(h.verified.date)}:<br/>${h.verified.diffs.map(esc).join('<br/>')}`]);
     const r = h.recon;
     if (r) {
       const diff = r.kiteQty - r.tradeQty, on = P.date(r.date);
@@ -168,6 +198,7 @@
   // ---------- pieces of pages (each design styles them) ----------
   const link = (href) => `data-href="${esc(href)}"`;
   P.href = { holding: (h) => '#/holdings/' + encodeURIComponent(h.symbol), cat: (n) => '#/categories/' + encodeURIComponent(n) };
+  const OUTSIDE_LABEL = { demerger: 'Demerger', discrepant: 'Shares moved in', 'moved in': 'Shares moved in', 'gold bond': 'Gold bond', 'console-dated': 'Shares moved in' };
   P.ui = {
     kpis: (list) => `<div class="kpis">${list.map(([k, v, sub]) => `<div class="kpi"><small>${k}</small><b>${v}</b>${sub ? `<span>${sub}</span>` : ''}</div>`).join('')}</div>`,
     homeKpis() {
@@ -198,27 +229,30 @@
         : [['Quantity', '0', 'all sold'], ['P&amp;L booked', `<span class="${sign(h.realised)}">${inr(h.realised, 0)}</span>`, ''],
            ['Yearly return (XIRR)', P.xirrHtml(h), ''], ['Orders', h.orders.length, '']]);
     },
-    catTable: (rows) => `<table class="tbl"><thead><tr><th>Category</th><th class="num">Invested</th><th class="num">Current value</th><th class="num">P&amp;L</th><th class="num">Share</th><th class="num">Yearly return</th></tr></thead>
+    pieLegend: (rows) => `<div class="pie-legend">${rows.map((c, i) => `<a class="pl" data-i="${i}" href="${P.href.cat(c.name)}"><i style="background:${P.pieColor(i)}"></i>
+        <span class="pn"><b>${esc(c.name)}</b><small class="muted">${(c.share * 100).toFixed(1)}% · XIRR ${c.xirr == null ? '—' : pct(c.xirr)}</small></span>
+        <span class="num">${inr(c.cur, 0)}<small class="${sign(c.pnl)}">${inr(c.pnl, 0)} (${pct(c.pnlPct)})</small></span></a>`).join('')}</div>`,
+    catTable: (rows) => `<div class="tblwrap"><table class="tbl"><thead><tr><th>Category</th><th class="num">Invested</th><th class="num">Current value</th><th class="num">P&amp;L</th><th class="num">Share</th><th class="num">Yearly return</th></tr></thead>
       <tbody>${rows.map((c) => `<tr ${link(P.href.cat(c.name))}><td><b>${esc(c.name)}</b> <small class="muted">${c.held.length}</small></td>
         <td class="num">${inr(c.inv, 0)}</td><td class="num">${inr(c.cur, 0)}</td>
         <td class="num ${sign(c.pnl)}">${inr(c.pnl, 0)} <small>${c.inv ? pct(c.pnlPct) : ''}</small></td>
-        <td class="num">${(c.share * 100).toFixed(1)}%</td><td class="num">${P.xirrHtml(c)}</td></tr>`).join('')}</tbody></table>`,
-    holdingsTable: (hs, opts = {}) => `<table class="tbl"><thead><tr><th>Name</th>${opts.cat === false ? '' : '<th>Category</th>'}<th class="num">Qty</th><th class="num">Avg</th><th class="num">Last price</th><th class="num">Invested</th><th class="num">Current value</th><th class="num">P&amp;L</th><th class="num">Yearly return</th></tr></thead>
+        <td class="num">${(c.share * 100).toFixed(1)}%</td><td class="num">${P.xirrHtml(c)}</td></tr>`).join('')}</tbody></table></div>`,
+    holdingsTable: (hs, opts = {}) => `<div class="tblwrap"><table class="tbl"><thead><tr><th>Name</th>${opts.cat === false ? '' : '<th>Category</th>'}<th class="num">Qty</th><th class="num">Avg</th><th class="num">Last price</th><th class="num">Invested</th><th class="num">Current value</th><th class="num">P&amp;L</th><th class="num">Yearly return</th><th class="num">From top</th><th>Verified on</th></tr></thead>
       <tbody>${hs.map((h) => `<tr ${link(P.href.holding(h))}><td><b>${esc(h.symbol)}</b> <small class="muted">${esc(h.kind)}</small></td>
         ${opts.cat === false ? '' : `<td><span class="tag">${esc(P.catOf(h))}</span></td>`}
         <td class="num">${h.qty > 0 ? P.qty(h.qty) : 'sold'}</td><td class="num">${h.qty > 0 ? inr(h.avg) : '—'}</td><td class="num">${inr(h.last)}</td>
         <td class="num">${h.qty > 0 ? inr(h.invested, 0) : '—'}</td><td class="num">${h.qty > 0 ? inr(h.current, 0) : '—'}</td>
         <td class="num ${sign(h.qty > 0 ? h.pnl : h.realised)}">${h.qty > 0 ? `${inr(h.pnl, 0)} <small>${pct(h.pnlPct)}</small>` : `${inr(h.realised, 0)} <small>booked</small>`}</td>
-        <td class="num">${P.xirrHtml(h)}</td></tr>`).join('') || '<tr><td colspan="9" class="muted">Nothing here.</td></tr>'}</tbody>${opts.total ? P.ui.totalRow(hs, opts.cat !== false) : ''}</table>`,
+        <td class="num">${P.xirrHtml(h)}</td><td class="num">${P.fromTopHtml(h)}</td><td>${P.verifiedHtml(h)}</td></tr>`).join('') || '<tr><td colspan="11" class="muted">Nothing here.</td></tr>'}</tbody>${opts.total ? P.ui.totalRow(hs, opts.cat !== false) : ''}</table></div>`,
     totalRow(hs, withCat) {
       const H = hs.filter((h) => h.qty > 0), inv = total(H, 'invested'), cur = total(H, 'current');
       return `<tfoot><tr><td>Total</td>${withCat ? '<td></td>' : ''}<td></td><td></td><td></td><td class="num">${inr(inv, 0)}</td><td class="num">${inr(cur, 0)}</td>
-        <td class="num ${sign(cur - inv)}">${inr(cur - inv, 0)} <small>${inv ? pct((cur - inv) / inv) : ''}</small></td><td></td></tr></tfoot>`;
+        <td class="num ${sign(cur - inv)}">${inr(cur - inv, 0)} <small>${inv ? pct((cur - inv) / inv) : ''}</small></td><td></td><td></td><td></td></tr></tfoot>`;
     },
     orders: (h) => `<table class="tbl orders"><thead><tr><th>Date</th><th>Type</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th></tr></thead>
       <tbody>${h.orders.slice().reverse().map((o) => `<tr data-id="${esc(o.id)}" title="Order ${esc(o.orderId)} · ${esc(o.exchange)}${o.time ? ' · ' + esc(o.time) : ''}">
-        <td>${P.date(o.date)}${o.fills > 1 ? ` <small class="muted">${o.fills} parts</small>` : ''}${o.symbol !== h.symbol ? ` <small class="muted">as ${esc(o.symbol)}</small>` : ''}</td>
-        <td><span class="pill ${o.type.toLowerCase()}">${o.type}</span></td>
+        <td>${P.date(o.date)}${o.fills > 1 ? ` <small class="muted">${o.fills} parts</small>` : ''}${o.outside && o.estimated ? ' <small class="muted" title="Zerodha Console has not confirmed this date yet">estimated date</small>' : ''}${o.symbol !== h.symbol ? ` <small class="muted">as ${esc(o.symbol)}</small>` : ''}</td>
+        <td><span class="pill ${o.type.toLowerCase()}">${o.outside ? esc(OUTSIDE_LABEL[o.outside] || 'Moved in') : o.type}</span></td>
         <td class="num">${P.qty(o.qty)}${o.adjusted ? ' <small class="muted">adj.</small>' : ''}</td><td class="num">${inr(o.price)}</td><td class="num">${inr(o.qty * o.price, 0)}</td></tr>`).join('') ||
         '<tr><td colspan="5" class="muted">No trades for this in your tradebook.</td></tr>'}</tbody></table>`,
     bars: (rows, href) => rows.map((r) => `<div class="bar" ${href ? link(href(r.name)) : ''} title="${esc(r.name)}: ${inr(r.value, 0)}">
@@ -286,6 +320,33 @@
     c.on('click', (p) => (location.hash = P.href.cat(rows[p.dataIndex].name)));
   };
 
+  const PIE = ['#5b4ee6', '#e8a33d', '#2fa88a', '#d9534f', '#3b8fd9', '#b45fc4', '#8aa63a', '#e0679b', '#6b7f99', '#c97b3a'];
+  P.pieColor = (i) => PIE[i % PIE.length];
+  // How the portfolio splits by category: one slice per category, sized by current value
+  P.catPie = (el, rows) => {
+    if (!rows.length) { el.innerHTML = '<div class="empty">Nothing held right now.</div>'; return; }
+    const c = P.newChart(el);
+    if (!c) return;
+    const t = P.totals();
+    c.setOption({
+      animation: false,
+      title: { text: inr(t.cur, 0), subtext: 'current value', left: 'center', top: 'center', textStyle: { color: P.css('--text'), fontSize: 16, fontWeight: 700 }, subtextStyle: { color: P.css('--muted'), fontSize: 11 } },
+      tooltip: { trigger: 'item', ...tip(), formatter: (p) => {
+        const r = rows[p.dataIndex];
+        return `<b>${esc(r.name)}</b><br/>Value: ${inr(r.cur, 0)} (${(r.share * 100).toFixed(1)}%)<br/>P&amp;L: <span style="color:${P.css(r.pnl >= 0 ? '--up' : '--down')}">${inr(r.pnl, 0)} (${pct(r.pnlPct)})</span><br/>Yearly return: ${r.xirr == null ? '—' : pct(r.xirr)}`;
+      } },
+      series: [{ type: 'pie', radius: ['52%', '82%'], center: ['50%', '50%'], avoidLabelOverlap: true, minAngle: 3, cursor: 'pointer',
+        label: { show: false }, labelLine: { show: false }, emphasis: { scaleSize: 6, itemStyle: { shadowBlur: 8, shadowColor: 'rgba(0,0,0,.25)' } },
+        itemStyle: { borderColor: P.css('--card'), borderWidth: 2, borderRadius: 4 },
+        data: rows.map((r, i) => ({ name: r.name, value: Math.max(r.cur, 0), itemStyle: { color: P.pieColor(i) } })) }],
+    });
+    c.on('click', (p) => (location.hash = P.href.cat(rows[p.dataIndex].name)));
+    document.querySelectorAll('.pie-legend .pl').forEach((a) => {  // hover a legend row to light up its slice
+      a.onmouseenter = () => c.dispatchAction({ type: 'highlight', dataIndex: +a.dataset.i });
+      a.onmouseleave = () => c.dispatchAction({ type: 'downplay', dataIndex: +a.dataset.i });
+    });
+  };
+
   // Value and money put in, day by day
   P.valueChart = (el, series) => {
     if (!series.length) { el.innerHTML = '<div class="empty">No history to draw yet.</div>'; return; }
@@ -312,6 +373,11 @@
     const c = (h.prices.length || h.orders.length) ? P.newChart(el) : null;
     if (!c && el && !el.innerHTML) el.innerHTML = '<div class="empty">No price history or trades to draw.</div>';
     const maxQty = Math.max(1, ...h.orders.map((o) => o.qty));
+    // Yahoo has no prices before the first listed day (a rename, or none at all): join your own trade prices instead
+    const firstDay = h.prices.length ? h.prices[0][0] : '9999-12-31';
+    const own = h.orders.filter((o) => o.date < firstDay).map((o) => [o.date, o.price]);
+    if (own.length && h.prices.length) own.push(h.prices[0]);
+    const events = P.events(h);
     const series = () => {
       const dots = (type) => h.orders.filter((o) => o.type === type).map((o) => ({
         value: [o.date, o.price], id: o.id, symbolSize: (9 + 26 * Math.sqrt(o.qty / maxQty)) * (o.id === selected ? 1.25 : 1),
@@ -319,6 +385,10 @@
       const line = P.css('--accent'), card = P.css('--card');
       return [
         { name: 'Price', type: 'line', showSymbol: false, data: h.prices, z: 1, lineStyle: { width: 1.6, color: line }, itemStyle: { color: line }, areaStyle: { color: fade(line) } },
+        ...(events.length ? [{ name: 'Events', type: 'line', data: [], silent: true, markLine: { symbol: 'none', silent: true, animation: false,
+          lineStyle: { color: P.css('--muted'), type: 'dashed', width: 1 }, label: { show: true, position: 'insideEndTop', color: P.css('--muted'), fontSize: 10, rotate: 90, formatter: (p) => p.name },
+          data: events.map((e) => ({ xAxis: e.date, name: '⚑ ' + e.text.split(':')[0].split(' (')[0] })) } }] : []),
+        ...(own.length ? [{ name: 'Your trade prices', type: 'line', showSymbol: false, data: own, z: 1, lineStyle: { width: 1.6, color: line, type: 'dashed', opacity: 0.6 } }] : []),
         { name: 'Buy', type: 'scatter', data: dots('BUY'), cursor: 'pointer', itemStyle: { color: P.css('--up'), opacity: 0.82, borderColor: card, borderWidth: 1.5 } },
         { name: 'Sell', type: 'scatter', data: dots('SELL'), cursor: 'pointer', itemStyle: { color: P.css('--down'), opacity: 0.82, borderColor: card, borderWidth: 1.5 } },
       ];
@@ -343,6 +413,7 @@
       tooltip: { trigger: 'axis', axisPointer: { type: 'line', lineStyle: { color: P.css('--muted'), type: 'dashed' } }, ...tip(), formatter: (ps) => {
         const d = ps[0].value[0], price = ps.find((p) => p.seriesName === 'Price');
         let s = `<b>${P.date(d)}</b>` + (price ? `<br/>Close: ${inr(price.value[1])}` : '');
+        events.filter((e) => Math.abs(Date.parse(e.date) - Date.parse(d)) <= 2 * DAY).forEach((e) => { s += `<br/>⚑ ${esc(e.text)}`; });
         h.orders.filter((o) => Math.abs(Date.parse(o.date) - Date.parse(d)) <= 2 * DAY).forEach((o) => {
           s += `<br/><span style="color:${P.css(o.type === 'BUY' ? '--up' : '--down')}">●</span> ${o.type} ${P.qty(o.qty)} @ ${inr(o.price)}`;
         });
@@ -477,6 +548,47 @@
     localStorage.setItem('theme', next);
     P.render();
   };
+
+  // ---------- click a column title to sort any table (again to reverse) ----------
+  const sorts = {};  // remembered per table, so a redraw keeps your sort
+  const cellValue = (td) => {
+    const t = td.textContent.trim();
+    if (/^\d{2} [A-Za-z]{3} \d{4}/.test(t)) { const d = Date.parse(t.slice(0, 11)); if (!isNaN(d)) return d; }
+    const m = t.replace(/,/g, '').match(/^[−-]?\+?₹?\s*[−-]?\+?\d+(\.\d+)?/);
+    if (m) return parseFloat(m[0].replace(/[₹\s+]/g, '').replace('−', '-'));
+    return /^(—|-|)$/.test(t) ? null : t.toLowerCase();
+  };
+  const tableKey = (tb) => [...tb.tHead.rows[0].cells].map((c) => c.dataset.label).join('|');
+  const sortTable = (tb) => {
+    const st = sorts[tableKey(tb)], body = tb.tBodies[0];
+    [...tb.tHead.rows[0].cells].forEach((c, i) => { c.dataset.sort = st && st.col === i ? (st.dir > 0 ? 'asc' : 'desc') : ''; });
+    if (!st || !body) return;
+    const rows = [...body.rows].filter((r) => !r.querySelector('td[colspan]'));
+    const vals = new Map(rows.map((r) => [r, r.cells[st.col] ? cellValue(r.cells[st.col]) : null]));
+    const nums = [...vals.values()].filter((v) => typeof v === 'number').length;
+    const numeric = nums >= [...vals.values()].filter((v) => v != null).length / 2;
+    const key = (r) => { const v = vals.get(r); return numeric ? (typeof v === 'number' ? v : null) : (v == null ? null : String(v)); };
+    rows.sort((a, b) => {
+      const x = key(a), y = key(b);
+      if (x == null || y == null) return x == null ? (y == null ? 0 : 1) : -1;  // empty values always last
+      return (numeric ? x - y : x.localeCompare(y, 'en', { numeric: true })) * st.dir;
+    });
+    rows.forEach((r) => body.appendChild(r));
+  };
+  P.initSort = () => document.querySelectorAll('table.tbl').forEach((tb) => {
+    if (tb.dataset.sortable || !tb.tHead || !tb.tBodies[0]) return;
+    tb.dataset.sortable = '1';
+    [...tb.tHead.rows[0].cells].forEach((c) => { c.dataset.label = c.textContent.trim(); c.title = 'Click to sort'; });
+    sortTable(tb);
+  });
+  document.addEventListener('click', (e) => {
+    const th = e.target.closest('table.tbl th'), tb = th && th.closest('table');
+    if (!tb || !tb.dataset.sortable) return;
+    const col = th.cellIndex, key = tableKey(tb), cur = sorts[key];
+    sorts[key] = { col, dir: cur && cur.col === col ? -cur.dir : (th.classList.contains('num') ? -1 : 1) };
+    sortTable(tb);
+  });
+  new MutationObserver(() => P.initSort()).observe(document.body, { childList: true, subtree: true });
   P.start = async (render) => {
     P.render = () => { P.dropCharts(); render(P.route()); };
     document.addEventListener('click', (e) => {
@@ -527,8 +639,13 @@
     ? `<span class="${sign(h.dayChange)}">${pct(h.dayChange)}</span> <small class="muted">${P.date(h.lastDate)}</small>`
     : h.priceFrom === 'kite' ? '<small class="muted">from Kite holdings file</small>' : '<small class="muted">no price</small>');
   const valueLegend = () => `<div class="legend"><span><i style="background:var(--accent)"></i>Value</span><span><i style="background:var(--bar-2)"></i>Invested</span></div>`;
-  const outsideNote = (hs) => (hs.some((h) => Math.abs(h.outsideCost) > 0.005)
-    ? `<div class="pad" style="padding-top:0"><small class="muted">Shares that were not trades (IPO, gold bond from RBI, demerger, moved in) join this chart on the holdings file date, ${P.date(P.DATA.holdingsDate)}.</small></div>` : '');
+  // Shares now join this chart on their own dates. What still moves on the holdings file date is the cost a demerger
+  // takes off the old share (Kite shows the new, lower cost only from then).
+  const outsideNote = (hs) => {
+    const moved = hs.filter((h) => Math.abs(h.outsideCost) > 1);
+    return moved.length
+      ? `<div class="pad" style="padding-top:0"><small class="muted">Where a company demerged (${moved.map((h) => esc(h.symbol)).join(', ')}), the cost taken off the old share shows on the holdings file date, ${P.date(P.DATA.holdingsDate)}. All other shares are on their own dates.</small></div>` : '';
+  };
 
   function rail(r) {
     $('#rail').innerHTML = `<a class="mark" href="#/" title="Home">₹</a>` +
@@ -563,10 +680,8 @@
           <div><small class="muted">Same money in Nifty 50</small><b>${N.xirr == null ? '—' : `<span class="${sign(N.xirr)}">${pct(N.xirr)}</span>`}</b><small class="muted">${N.value == null ? 'no Nifty prices' : 'worth ' + inr(N.value, 0)}</small></div></div></div>
       <div class="card"><div class="card-head"><b>Portfolio value over time</b>${valueLegend()}</div><div class="chart" id="c1"></div>${outsideNote(P.DATA.holdings)}</div>
       <div class="head"><h2>Categories</h2><a href="#/categories/all">All categories →</a></div>
-      <div class="catcards">${cats.filter((c) => c.held.length).map((c) => `<a class="catcard" href="${P.href.cat(c.name)}">
-          <div class="t"><b>${esc(c.name)}</b><span class="muted">${(c.share * 100).toFixed(1)}%</span></div><div class="v">${inr(c.cur, 0)}</div>
-          <div class="meter"><i style="width:${(c.share * 100).toFixed(1)}%"></i></div>
-          <div class="t"><span class="${sign(c.pnl)}">${inr(c.pnl, 0)} (${pct(c.pnlPct)})</span><span class="muted">XIRR ${c.xirr == null ? '—' : pct(c.xirr)}</span></div></a>`).join('')}</div>
+      <div class="card catsplit"><div class="card-head"><b>Portfolio split by category</b><span class="muted">hover a slice, click to open</span></div>
+        <div class="pie-split"><div class="chart pie" id="pie"></div>${P.ui.pieLegend(cats.filter((c) => c.held.length))}</div></div>
       <div class="cols">
         <div class="card"><div class="card-head"><b>Doing best</b><span class="muted">on what you hold</span></div><div class="pad">${P.ui.movers(true)}</div></div>
         <div class="card"><div class="card-head"><b>Doing worst</b><span class="muted">on what you hold</span></div><div class="pad">${P.ui.movers(false)}</div></div>
@@ -575,6 +690,7 @@
       </div>
       <div class="note info">${P.ui.xirrNote()}</div>`;
     P.valueChart($('#c1'), P.series(P.DATA.holdings));
+    P.catPie($('#pie'), cats.filter((c) => c.held.length));
   }
 
   // ---------- holdings: list grouped by category, the chosen one on the right ----------
@@ -627,9 +743,11 @@
       <div class="head"><div><h1>${esc(h.symbol)}</h1><div class="sub">${esc(h.name !== h.symbol ? h.name + ' · ' : '')}${esc(h.kind)}${h.sector && h.sector !== 'ETF' ? ' · ' + esc(h.sector) : ''}</div>${P.ui.catPicker(h)}</div>
         <div class="price"><b>${inr(h.last)}</b><div>${priceLine(h)}</div></div></div>
       ${P.ui.holdingKpis(h)}<div class="notes">${P.notes(h)}</div>
-      <div class="card"><div class="card-head"><b>Daily price and your trades</b><div class="legend"><span><i style="background:var(--up)"></i>Buy</span><span><i style="background:var(--down)"></i>Sell</span><span>bigger dot = more shares</span></div></div><div class="chart tall" id="c1"></div></div>
+      <div class="card"><div class="card-head"><b>Daily price and your trades</b><div class="legend"><span><i style="background:var(--up)"></i>Buy</span><span><i style="background:var(--down)"></i>Sell</span><span>bigger dot = more shares</span><span id="gapnote"></span></div></div><div class="chart tall" id="c1"></div></div>
       <div class="card"><div class="card-head"><b>Buy / sell orders</b><span class="muted">${P.plural(h.orders.length, 'order')} · click one to find it on the chart</span></div><div class="scroll" id="ord">${P.ui.orders(h)}</div></div>`;
     P.priceChart($('#c1'), $('#ord'), h);
+    if (!h.prices.length || h.orders.some((o) => o.date < h.prices[0][0]))
+      $('#gapnote').textContent = 'dashed = your own trade prices (no market prices for this period)';
   }
 
   function allHoldings() {
